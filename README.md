@@ -30,6 +30,7 @@ Todo está en el grupo **Opciones** del filtro y viene apagado, así que un filt
 | Margen | Espacio extra alrededor de la fuente, en % de su tamaño por lado, para que lo que gira hacia afuera no se corte. |
 | Supersampling 2x | Dibuja al doble de resolución y reduce: orillas suaves y menos parpadeo en ángulos fuertes, a cambio de más GPU. |
 | Ocultar la cara trasera | No dibuja la fuente cuando queda de espaldas a la cámara. |
+| Filtrado de calidad (mipmaps y anisotrópico) | Dibuja la fuente plana y la gira como textura, muestreada con mipmaps y anisotrópico 16x: el texto y las líneas finas ya no parpadean de lejos ni en ángulos fuertes. Funciona también con Dibujar directo. |
 | Dibujar directo (sin recorte) | Pinta la fuente con su perspectiva directamente en la escena, como BFX 3D Rotation: lo que gira hacia afuera se ve completo sin margen y sin textura intermedia. En este modo Margen y Supersampling no aplican. Debe ser el último filtro de la fuente, porque uno que venga después lo vuelve a recortar. |
 
 Funciona con las transiciones de [Move](https://github.com/exeldro/obs-move-transition) igual que el original.
@@ -69,6 +70,7 @@ New options, in the filter's **Options** group and all off by default:
 | Margin | Extra space around the source, as a percentage of its size on each side, so parts that rotate outward are not clipped. |
 | Supersampling 2x | Renders at twice the resolution and scales down: smoother edges and less shimmering at steep angles, at the cost of more GPU. |
 | Hide back face | Hides the source when it is turned away from the camera. |
+| High quality filtering (mipmaps and anisotropic) | Draws the source flat and rotates it as a texture, sampled with mipmaps and 16x anisotropic filtering: text and fine lines stop shimmering when far away or at steep angles. Also works with Draw directly. |
 | Draw directly (no clipping) | Paints the source with its perspective straight into the scene, like BFX 3D Rotation: whatever turns outward is fully visible with no margin and no intermediate texture. Margin and Supersampling do not apply. Keep it as the last filter on the source; a filter after it clips it again. |
 
 It works with [Move](https://github.com/exeldro/obs-move-transition) transitions like the original. To rotate it by dragging over the source image, use [Shader Dock](https://github.com/hjmeneses/shader-dock).

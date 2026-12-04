@@ -8,6 +8,11 @@
 #define MODE_PERSPECTIVE 0
 #define MODE_ORTHOGRAPHIC 1
 
+// Reducciones de la fuente plana para el filtrado de calidad: 1/2, 1/4, 1/8 y 1/16
+#define MIP_LEVELS 4
+
+static gs_effect_t *hq_effect = NULL; // data/3d-effect-hq.effect
+
 float (*move_get_transition_filter)(obs_source_t *filter_from, obs_source_t **filter_to) = NULL;
 
 struct effect_3d_transform {
@@ -28,9 +33,12 @@ struct effect_3d {
 	bool supersample; // dibuja al doble de resolución y reduce: orillas suavizadas
 	bool hide_back;   // no dibuja cuando se ve la cara trasera
 	bool direct;      // dibuja directo en la escena (como BFX): nada se corta y el margen sobra
+	bool hq;          // filtrado de calidad: la fuente plana se muestrea con mipmaps y anisotrópico
 
 	bool processed_frame;
-	gs_texrender_t *render;
+	gs_texrender_t *render;           // salida del modo normal (con margen y supersampling)
+	gs_texrender_t *flat;             // la fuente sin transformar (modo directo y de calidad)
+	gs_texrender_t *mips[MIP_LEVELS]; // reducciones de flat
 	enum gs_color_space space;
 };
 
@@ -67,6 +75,7 @@ void effect_3d_update(void *data, obs_data_t *settings)
 	context->supersample = obs_data_get_bool(settings, "supersample");
 	context->hide_back = obs_data_get_bool(settings, "hide_back");
 	context->direct = obs_data_get_bool(settings, "direct");
+	context->hq = obs_data_get_bool(settings, "hq_sampling");
 }
 
 static void *effect_3d_create(obs_data_t *settings, obs_source_t *source)
@@ -80,11 +89,12 @@ static void *effect_3d_create(obs_data_t *settings, obs_source_t *source)
 static void effect_3d_destroy(void *data)
 {
 	struct effect_3d *context = data;
-	if (context->render) {
-		obs_enter_graphics();
-		gs_texrender_destroy(context->render);
-		obs_leave_graphics();
-	}
+	obs_enter_graphics();
+	gs_texrender_destroy(context->render);
+	gs_texrender_destroy(context->flat);
+	for (int i = 0; i < MIP_LEVELS; i++)
+		gs_texrender_destroy(context->mips[i]);
+	obs_leave_graphics();
 	bfree(context);
 }
 
@@ -111,8 +121,8 @@ static obs_properties_t *effect_3d_properties(void *data)
 	UNUSED_PARAMETER(data);
 	obs_properties_t *ppts = obs_properties_create();
 
-	obs_property_t *p =
-		obs_properties_add_list(ppts, "mode", obs_module_text("Mode"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_t *p = obs_properties_add_list(ppts, "mode", obs_module_text("Mode"), OBS_COMBO_TYPE_LIST,
+						    OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(p, obs_module_text("Perspective"), MODE_PERSPECTIVE);
 	obs_property_list_add_int(p, obs_module_text("Orthographic"), MODE_ORTHOGRAPHIC);
 	obs_property_set_modified_callback(p, effect_3d_mode_changed);
@@ -171,6 +181,9 @@ static obs_properties_t *effect_3d_properties(void *data)
 
 	p = obs_properties_add_bool(opts, "supersample", obs_module_text("Supersample"));
 	obs_property_set_long_description(p, obs_module_text("Supersample.Description"));
+
+	p = obs_properties_add_bool(opts, "hq_sampling", obs_module_text("HqSampling"));
+	obs_property_set_long_description(p, obs_module_text("HqSampling.Description"));
 
 	obs_properties_add_bool(opts, "hide_back", obs_module_text("HideBack"));
 
@@ -270,7 +283,7 @@ static float lerpf(float a, float b, float f)
 
 // Mezcla dos transformaciones (f = 0: a, f = 1: b), para las transiciones de Move
 static void effect_3d_transform_lerp(struct effect_3d_transform *dst, const struct effect_3d_transform *a,
-				      const struct effect_3d_transform *b, float f)
+				     const struct effect_3d_transform *b, float f)
 {
 	dst->fov = lerpf(a->fov, b->fov, f);
 	vec3_set(&dst->position, lerpf(a->position.x, b->position.x, f), lerpf(a->position.y, b->position.y, f),
@@ -314,7 +327,8 @@ static void effect_3d_set_projection(const struct effect_3d *context, const stru
 }
 
 // Cámara y transformación de la fuente sobre la pila de matrices (espacio de vista)
-static void effect_3d_apply_model(const struct effect_3d *context, const struct effect_3d_transform *t, float w, float h)
+static void effect_3d_apply_model(const struct effect_3d *context, const struct effect_3d_transform *t, float w,
+				  float h)
 {
 	if (context->mode != MODE_ORTHOGRAPHIC) {
 		// Con la cámara a 1 la fuente sin girar solo llena su recuadro con FOV 90.
@@ -347,8 +361,8 @@ static void effect_3d_apply_model(const struct effect_3d *context, const struct 
 	gs_matrix_scale3f(2.0f / w, 2.0f / h, 1.0f);
 }
 
-static void effect_3d_set_matrices(const struct effect_3d *context, const struct effect_3d_transform *t, float w, float h,
-				   float kx, float ky)
+static void effect_3d_set_matrices(const struct effect_3d *context, const struct effect_3d_transform *t, float w,
+				   float h, float kx, float ky)
 {
 	effect_3d_set_projection(context, t, w, h, kx, ky);
 	effect_3d_apply_model(context, t, w, h);
@@ -411,16 +425,18 @@ static bool effect_3d_facing_away(const struct effect_3d *context, float w, floa
 	return vec3_dot(&n, &center) > 0.0f;
 }
 
-void effect_3d_draw_frame(struct effect_3d *context, uint32_t w, uint32_t h)
+// Pinta tex (w x h) con la matriz actual, convirtiendo de context->space al espacio de color de
+// destino. Con hq usa el efecto de calidad, que necesita las reducciones ya hechas
+// (effect_3d_build_mips); si el efecto no cargó, cae al de OBS.
+static void effect_3d_draw_texture(struct effect_3d *context, gs_texture_t *tex, uint32_t w, uint32_t h, bool hq)
 {
+	if (!tex)
+		return;
 	const enum gs_color_space current_space = gs_get_color_space();
 	float multiplier;
 	const char *technique = get_tech_name_and_multiplier(current_space, context->space, &multiplier);
 
-	gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	gs_texture_t *tex = gs_texrender_get_texture(context->render);
-	if (!tex)
-		return;
+	gs_effect_t *effect = hq && hq_effect ? hq_effect : obs_get_base_effect(OBS_EFFECT_DEFAULT);
 
 	gs_blend_state_push();
 	gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
@@ -430,13 +446,101 @@ void effect_3d_draw_frame(struct effect_3d *context, uint32_t w, uint32_t h)
 
 	gs_effect_set_texture_srgb(gs_effect_get_param_by_name(effect, "image"), tex);
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "multiplier"), multiplier);
+	if (effect == hq_effect) {
+		static const char *const names[MIP_LEVELS] = {"mip1", "mip2", "mip3", "mip4"};
+		gs_texture_t *level = tex;
+		for (int i = 0; i < MIP_LEVELS; i++) {
+			gs_texture_t *mip = context->mips[i] ? gs_texrender_get_texture(context->mips[i]) : NULL;
+			if (mip)
+				level = mip; // si un nivel falló, se repite el anterior
+			gs_effect_set_texture_srgb(gs_effect_get_param_by_name(effect, names[i]), level);
+		}
+		struct vec2 size;
+		vec2_set(&size, (float)gs_texture_get_width(tex), (float)gs_texture_get_height(tex));
+		gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "tex_size"), &size);
+	}
 
-	// Con supersampling la textura mide el doble: el muestreo lineal promedia 2x2 pixeles
+	// Con supersampling la textura de salida mide el doble: el muestreo lineal promedia 2x2 pixeles
 	while (gs_effect_loop(effect, technique))
 		gs_draw_sprite(tex, 0, w, h);
 
 	gs_enable_framebuffer_srgb(previous);
 	gs_blend_state_pop();
+}
+
+// Dibuja la fuente sin transformar en context->flat (bw x bh) y guarda su espacio de color
+static void effect_3d_render_flat(struct effect_3d *context, obs_source_t *target, obs_source_t *parent, uint32_t bw,
+				  uint32_t bh)
+{
+	const enum gs_color_space preferred_spaces[] = {
+		GS_CS_SRGB,
+		GS_CS_SRGB_16F,
+		GS_CS_709_EXTENDED,
+	};
+	const enum gs_color_space space =
+		obs_source_get_color_space(target, OBS_COUNTOF(preferred_spaces), preferred_spaces);
+	const enum gs_color_format format = gs_get_format_from_space(space);
+	if (!context->flat || gs_texrender_get_format(context->flat) != format) {
+		gs_texrender_destroy(context->flat);
+		context->flat = gs_texrender_create(format, GS_ZS_NONE);
+	} else {
+		gs_texrender_reset(context->flat);
+	}
+	if (gs_texrender_begin_with_color_space(context->flat, bw, bh, space)) {
+		gs_blend_state_push();
+		gs_reset_blend_state();
+		gs_enable_blending(false);
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+		struct vec4 clear_color;
+		vec4_zero(&clear_color);
+		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+		gs_ortho(0.0f, (float)bw, 0.0f, (float)bh, -100.0f, 100.0f);
+		const uint32_t flags = obs_source_get_output_flags(target);
+		if (target == parent && !(flags & OBS_SOURCE_CUSTOM_DRAW) && !(flags & OBS_SOURCE_ASYNC))
+			obs_source_default_render(target);
+		else
+			obs_source_video_render(target);
+		gs_blend_state_pop();
+		gs_texrender_end(context->flat);
+		context->space = space;
+	}
+}
+
+// Reducciones de context->flat a la mitad, cada una a partir de la anterior: el muestreo lineal
+// exacto 2:1 promedia 2x2 pixeles (en lineal, gracias al sRGB del framebuffer)
+static void effect_3d_build_mips(struct effect_3d *context, uint32_t bw, uint32_t bh)
+{
+	gs_texture_t *prev = gs_texrender_get_texture(context->flat);
+	if (!prev)
+		return;
+	const enum gs_color_format format = gs_get_format_from_space(context->space);
+	gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+
+	for (int i = 0; i < MIP_LEVELS; i++) {
+		const uint32_t mw = bw >> (i + 1) ? bw >> (i + 1) : 1;
+		const uint32_t mh = bh >> (i + 1) ? bh >> (i + 1) : 1;
+		gs_texrender_t **mip = &context->mips[i];
+		if (!*mip || gs_texrender_get_format(*mip) != format) {
+			gs_texrender_destroy(*mip);
+			*mip = gs_texrender_create(format, GS_ZS_NONE);
+		} else {
+			gs_texrender_reset(*mip);
+		}
+		if (!gs_texrender_begin_with_color_space(*mip, mw, mh, context->space))
+			return;
+		gs_blend_state_push();
+		gs_enable_blending(false);
+		const bool previous = gs_framebuffer_srgb_enabled();
+		gs_enable_framebuffer_srgb(true);
+		gs_ortho(0.0f, (float)mw, 0.0f, (float)mh, -100.0f, 100.0f);
+		gs_effect_set_texture_srgb(gs_effect_get_param_by_name(effect, "image"), prev);
+		while (gs_effect_loop(effect, "Draw"))
+			gs_draw_sprite(prev, 0, mw, mh);
+		gs_enable_framebuffer_srgb(previous);
+		gs_blend_state_pop();
+		gs_texrender_end(*mip);
+		prev = gs_texrender_get_texture(*mip);
+	}
 }
 
 // Dibuja la fuente tal cual en la textura (una vez por cuadro) y la pinta con la perspectiva
@@ -449,38 +553,9 @@ static void effect_3d_render_direct(struct effect_3d *context, obs_source_t *tar
 	const float w = (float)bw, h = (float)bh;
 
 	if (!context->processed_frame) {
-		const enum gs_color_space preferred_spaces[] = {
-			GS_CS_SRGB,
-			GS_CS_SRGB_16F,
-			GS_CS_709_EXTENDED,
-		};
-		const enum gs_color_space space =
-			obs_source_get_color_space(target, OBS_COUNTOF(preferred_spaces), preferred_spaces);
-		const enum gs_color_format format = gs_get_format_from_space(space);
-		if (!context->render || gs_texrender_get_format(context->render) != format) {
-			gs_texrender_destroy(context->render);
-			context->render = gs_texrender_create(format, GS_ZS_NONE);
-		} else {
-			gs_texrender_reset(context->render);
-		}
-		if (gs_texrender_begin_with_color_space(context->render, bw, bh, space)) {
-			gs_blend_state_push();
-			gs_reset_blend_state();
-			gs_enable_blending(false);
-			gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-			struct vec4 clear_color;
-			vec4_zero(&clear_color);
-			gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
-			gs_ortho(0.0f, w, 0.0f, h, -100.0f, 100.0f);
-			const uint32_t flags = obs_source_get_output_flags(target);
-			if (target == parent && !(flags & OBS_SOURCE_CUSTOM_DRAW) && !(flags & OBS_SOURCE_ASYNC))
-				obs_source_default_render(target);
-			else
-				obs_source_video_render(target);
-			gs_blend_state_pop();
-			gs_texrender_end(context->render);
-			context->space = space;
-		}
+		effect_3d_render_flat(context, target, parent, bw, bh);
+		if (context->hq)
+			effect_3d_build_mips(context, bw, bh);
 		context->processed_frame = true;
 	}
 
@@ -498,7 +573,8 @@ static void effect_3d_render_direct(struct effect_3d *context, obs_source_t *tar
 	effect_3d_direct_matrix(&m, context, t, w, h);
 	gs_matrix_push();
 	gs_matrix_mul(&m);
-	effect_3d_draw_frame(context, bw, bh);
+	effect_3d_draw_texture(context, context->flat ? gs_texrender_get_texture(context->flat) : NULL, bw, bh,
+			       context->hq);
 	gs_matrix_pop();
 }
 
@@ -545,8 +621,16 @@ void effect_3d_video_render(void *data, gs_effect_t *eff)
 	}
 
 	if (f == 0.0f && context->processed_frame) {
-		effect_3d_draw_frame(context, out_width, out_height);
+		effect_3d_draw_texture(context, gs_texrender_get_texture(context->render), out_width, out_height,
+				       false);
 		return;
+	}
+
+	// Filtrado de calidad: la fuente se dibuja plana una vez y luego se transforma como textura,
+	// para muestrearla con nuestro efecto en lugar del de OBS
+	if (context->hq) {
+		effect_3d_render_flat(context, target, parent, base_width, base_height);
+		effect_3d_build_mips(context, base_width, base_height);
 	}
 
 	const enum gs_color_space preferred_spaces[] = {
@@ -554,7 +638,8 @@ void effect_3d_video_render(void *data, gs_effect_t *eff)
 		GS_CS_SRGB_16F,
 		GS_CS_709_EXTENDED,
 	};
-	const enum gs_color_space space = obs_source_get_color_space(target, OBS_COUNTOF(preferred_spaces), preferred_spaces);
+	const enum gs_color_space space =
+		obs_source_get_color_space(target, OBS_COUNTOF(preferred_spaces), preferred_spaces);
 	const enum gs_color_format format = gs_get_format_from_space(space);
 	if (!context->render || gs_texrender_get_format(context->render) != format) {
 		gs_texrender_destroy(context->render);
@@ -585,7 +670,11 @@ void effect_3d_video_render(void *data, gs_effect_t *eff)
 		effect_3d_set_matrices(context, &t, w, h, (float)out_width / w, (float)out_height / h);
 
 		if (!context->hide_back || !effect_3d_facing_away(context, w, h)) {
-			if (target == parent && !custom_draw && !async)
+			if (context->hq)
+				effect_3d_draw_texture(context,
+						       context->flat ? gs_texrender_get_texture(context->flat) : NULL,
+						       base_width, base_height, true);
+			else if (target == parent && !custom_draw && !async)
 				obs_source_default_render(target);
 			else
 				obs_source_video_render(target);
@@ -598,7 +687,7 @@ void effect_3d_video_render(void *data, gs_effect_t *eff)
 	}
 	if (f == 0.0f)
 		context->processed_frame = true;
-	effect_3d_draw_frame(context, out_width, out_height);
+	effect_3d_draw_texture(context, gs_texrender_get_texture(context->render), out_width, out_height, false);
 }
 
 void effect_3d_video_tick(void *data, float seconds)
@@ -620,6 +709,7 @@ void effect_3d_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "margin", 0.0);
 	obs_data_set_default_bool(settings, "supersample", false);
 	obs_data_set_default_bool(settings, "hide_back", false);
+	obs_data_set_default_bool(settings, "hq_sampling", false);
 }
 
 OBS_DECLARE_MODULE()
@@ -655,8 +745,28 @@ struct obs_source_info effect_3d_info = {
 bool obs_module_load(void)
 {
 	blog(LOG_INFO, "[3D Effect 2] loaded version %s", PROJECT_VERSION);
+	char *file = obs_module_file("3d-effect-hq.effect");
+	if (file) {
+		char *errors = NULL;
+		obs_enter_graphics();
+		hq_effect = gs_effect_create_from_file(file, &errors);
+		obs_leave_graphics();
+		if (!hq_effect)
+			blog(LOG_WARNING, "[3D Effect 2] could not load %s: %s", file,
+			     errors ? errors : "(no details)");
+		bfree(errors);
+		bfree(file);
+	}
 	obs_register_source(&effect_3d_info);
 	return true;
+}
+
+void obs_module_unload(void)
+{
+	obs_enter_graphics();
+	gs_effect_destroy(hq_effect);
+	obs_leave_graphics();
+	hq_effect = NULL;
 }
 
 void obs_module_post_load()
