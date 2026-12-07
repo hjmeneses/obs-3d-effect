@@ -51,37 +51,57 @@ Con la [plantilla oficial de plugins de OBS](https://github.com/obsproject/obs-p
 
 Siguiendo las [directrices de recursos de OBS](https://obsproject.com/forum/resources/) y la [política de IA de OBS Studio](https://github.com/obsproject/obs-studio/blob/master/CONTRIBUTING.md#aimachine-learning-policy):
 
-- **Asistencia de IA:** El filtro original es obra de Exeldro; las extensiones de este fork (Conservar tamaño, Margen, Supersampling 2x, Ocultar cara trasera, Dibujar directo, CI y documentación) se desarrollaron con apoyo de asistentes de programación de IA, bajo dirección, revisión y pruebas del autor.
+- **Asistencia de IA:** El filtro original es obra de Exeldro; las extensiones de este fork (Conservar tamaño, Margen, Supersampling 2x, Ocultar cara trasera, Filtrado de calidad, Dibujar directo, CI y documentación) se desarrollaron con apoyo de asistentes de programación de IA, bajo dirección, revisión y pruebas del autor.
 - **Verificación y pruebas:** Compilado en CI para Windows, macOS y Ubuntu, y probado en vivo en OBS Studio 33 junto al 3D Effect original y [Shader Dock](https://github.com/hjmeneses/shader-dock) (paquete de macOS compilado pero sin probar en hardware).
 
 ---
 
 ## English
 
-A filter for **OBS Studio** that rotates and moves a source in 3D. It starts from Exeldro's [3D Effect](https://github.com/exeldro/obs-3d-effect) (all credit for the original filter is his) and adds options so the source keeps its size, does not get clipped when it rotates, and stays smooth at steep angles. It has its own id, so it **runs next to the original**: you can keep both installed and your 3D Effect scenes stay as they are.
+A filter for **OBS Studio** that rotates and moves a source in 3D. It starts from Exeldro's [3D Effect](https://github.com/exeldro/obs-3d-effect) (all credit for the original filter goes to Exeldro) and adds options so the source keeps its size, does not get clipped when it rotates, and looks smooth at steep angles. It has its own id, so it **runs next to the original**: you can keep both installed and your scenes with 3D Effect stay as they are.
 
-**Download:** [latest release](https://github.com/hjmeneses/obs-3d-effect/releases/latest) (built for OBS 33). Windows: with OBS closed, extract the zip into `C:\ProgramData\obs-studio\plugins`. Ubuntu: `sudo apt install ./3d-effect-2-<version>-x86_64-linux-gnu.deb`. macOS: install the `.pkg` (built but untested). Then add **Filters → + → 3D Effect 2**.
+### Download and install
 
-New options, in the filter's **Options** group and all off by default:
+Download the latest [release](https://github.com/hjmeneses/obs-3d-effect/releases/latest) (built for OBS 33):
+
+- **Windows:** with OBS closed, unzip the `.zip` into `C:\ProgramData\obs-studio\plugins`.
+- **Ubuntu:** `sudo apt install ./3d-effect-2-<version>-x86_64-linux-gnu.deb`.
+- **macOS:** install the `.pkg` (built for macOS but untested).
+
+On a source: **Filters → + → 3D Effect 2** (in Spanish, **Efecto 3D 2**).
+
+### What it adds to 3D Effect
+
+Everything is in the filter's **Options** group and starts off, so a new filter behaves like the original until you change it.
 
 | Option | What it does |
 |---|---|
 | Keep size and use real units | The field of view no longer changes the size of the unrotated source (like CSS perspective), and Position X/Y/Z are real source pixels that do not depend on Scale. |
-| Margin | Extra space around the source, as a percentage of its size on each side, so parts that rotate outward are not clipped. |
-| Supersampling 2x | Renders at twice the resolution and scales down: smoother edges and less shimmering at steep angles, at the cost of more GPU. |
-| Hide back face | Hides the source when it is turned away from the camera. |
-| High quality filtering (mipmaps and anisotropic) | Draws the source flat and rotates it as a texture, sampled with mipmaps and 16x anisotropic filtering: text and fine lines stop shimmering when far away or at steep angles. Also works with Draw directly. |
-| Draw directly (no clipping) | Paints the source with its perspective straight into the scene, like BFX 3D Rotation: whatever turns outward is fully visible with no margin and no intermediate texture. Margin and Supersampling do not apply. Keep it as the last filter on the source; a filter after it clips it again. |
+| Margin | Extra space around the source, as a percentage of its size on each side, so what rotates outward is not clipped. |
+| Supersampling 2x | Renders at twice the resolution and scales down: smooth edges and less shimmering at steep angles, at the cost of more GPU. |
+| Hide back face | Does not draw the source when it is turned away from the camera. |
+| High quality filtering (mipmaps and anisotropic) | Draws the source flat and rotates it as a texture, sampled with mipmaps and 16x anisotropic filtering: text and fine lines no longer shimmer when far away or at steep angles. Also works with Draw directly. |
+| Draw directly (no clipping) | Paints the source with its perspective straight into the scene, like BFX 3D Rotation: whatever rotates outward is fully visible, with no margin and no intermediate texture. In this mode Margin and Supersampling do not apply. It must be the last filter on the source, because a filter after it clips it again. |
 
-It works with [Move](https://github.com/exeldro/obs-move-transition) transitions like the original. To rotate it by dragging over the source image, use [Shader Dock](https://github.com/hjmeneses/shader-dock).
+It works with [Move](https://github.com/exeldro/obs-move-transition) transitions just like the original.
 
-Branches: `effect-2` (default) is 3D Effect 2; `improvements` holds the first changes, still under the original id (it replaced 3D Effect instead of running next to it) and is no longer updated; `master` is Exeldro's original, unchanged.
+To rotate it with the mouse by dragging over the source image, use [Shader Dock](https://github.com/hjmeneses/shader-dock).
+
+### Build
+
+With the official [OBS plugin template](https://github.com/obsproject/obs-plugintemplate): `cmake --preset windows-x64` and `cmake --build build_x64 --config RelWithDebInfo`. The code is in `src/`.
+
+### Branches
+
+- `effect-2` (default): 3D Effect 2.
+- `improvements`: the first changes, still under the original's id (it replaced 3D Effect instead of running next to it). No longer updated.
+- `master`: Exeldro's original, unchanged.
 
 ### Development Transparency & AI Disclosure
 
 In compliance with the [OBS Project Resource Guidelines](https://obsproject.com/forum/resources/) and the [OBS AI/Machine Learning Policy](https://github.com/obsproject/obs-studio/blob/master/CONTRIBUTING.md#aimachine-learning-policy):
 
-- **AI Assistance:** The original filter is Exeldro's work; the fork additions (Keep size, Margin, Supersampling 2x, Hide back face, Direct draw, CI, and documentation) were developed with the assistance of AI coding tools under the author's direction, review, and testing.
+- **AI Assistance:** The original filter is Exeldro's work; the fork additions (Keep size, Margin, Supersampling 2x, Hide back face, High quality filtering, Draw directly, CI, and documentation) were developed with the assistance of AI coding tools under the author's direction, review, and testing.
 - **Verification & Testing:** Built in CI for Windows, macOS, and Ubuntu, and tested live in OBS Studio 33 alongside the original 3D Effect and [Shader Dock](https://github.com/hjmeneses/shader-dock) (macOS package built but untested on hardware).
 
 ## License
