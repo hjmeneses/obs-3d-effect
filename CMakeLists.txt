@@ -19,3 +19,6 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_BINARY
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/3d-effect.c src/3d-effect.h)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
+
+configure_file(cmake/manifest.json.in manifest.json @ONLY)
+target_add_resource(${CMAKE_PROJECT_NAME} "${CMAKE_CURRENT_BINARY_DIR}/manifest.json")
